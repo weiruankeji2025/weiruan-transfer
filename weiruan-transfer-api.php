@@ -1,11 +1,16 @@
 <?php
 /** Plugin Name: 威软临时文件传输 API
  * Description: 临时文件传输后端：上传得取件码，到期自动删除。
- * Version: 1.0.0
+ * Version: 1.0.1
  * Author: 威软科技 */
 if (!defined('ABSPATH')) exit;
 function wrt_dir() { $u = wp_upload_dir(); $d = $u['basedir'] . '/wr-transfer'; if (!is_dir($d)) { wp_mkdir_p($d); file_put_contents($d . '/index.html', ''); file_put_contents($d . '/.htaccess', "Deny from all\n"); } return $d; }
-function wrt_cleanup() { foreach (glob(wrt_dir() . '/*.json') ?: [] as $j) { $m = json_decode(file_get_contents($j), true); if (!$m || time() > ($m['exp'] ?? 0)) { @unlink($j); if (!empty($m['file'])) @unlink(wrt_dir() . '/' . $m['file']); } } }
+function wrt_cleanup() { foreach (glob(wrt_dir() . '/*.json') ?: [] as $j) { $m = json_decode(file_get_contents($j), true); if (!$m || time() > ($m['exp'] ?? 0)) { @unlink($j); if (!empty($m['file'])) @unlink(wrt_dir() . '/' . basename($m['file'])); } } }
+
+function wrt_meta_path($code) { return wrt_dir() . '/' . hash('sha256', 'wrt:' . $code) . '.json'; }
+function wrt_fail_limited() { $k='wrt_fail_'.md5($_SERVER['REMOTE_ADDR']??'x'); return (int)get_transient($k) >= 30; }
+function wrt_fail_hit() { $k='wrt_fail_'.md5($_SERVER['REMOTE_ADDR']??'x'); set_transient($k,(int)get_transient($k)+1,10*MINUTE_IN_SECONDS); }
+function wrt_total_bytes() { $t=0; foreach (glob(wrt_dir().'/*.bin')?:[] as $f) $t+=filesize($f); return $t; }
 add_action('rest_api_init', function () {
     register_rest_route('wr-transfer/v1', '/upload', ['methods' => 'POST', 'permission_callback' => '__return_true', 'callback' => function ($req) {
         wrt_cleanup();
@@ -18,39 +23,43 @@ add_action('rest_api_init', function () {
         $f = $files['file'];
         if ($f['error'] !== UPLOAD_ERR_OK) return new WP_Error('up', '上传失败', ['status' => 400]);
         if ($f['size'] > 100 * 1024 * 1024) return new WP_Error('big', '文件不能超过 100MB', ['status' => 413]);
+        if (wrt_total_bytes() + $f['size'] > 2 * 1024 * 1024 * 1024) return new WP_Error('full', '临时空间已满，稍后再试', ['status' => 507]);
         $hours = min(168, max(1, (int) $req->get_param('hours') ?: 24));
-        $code = strtoupper(substr(bin2hex(random_bytes(4)), 0, 6));
-        $ext = strtolower(pathinfo($f['name'], PATHINFO_EXTENSION));
-        $stored = $code . '_' . bin2hex(random_bytes(6)) . ($ext ? '.' . preg_replace('/[^a-z0-9]/', '', $ext) : '');
+        do { $code = strtoupper(substr(bin2hex(random_bytes(4)), 0, 6)); } while (file_exists(wrt_meta_path($code)));
+        // Never keep the uploader's extension: uploads dir is web-accessible and
+        // .htaccess does not protect it on nginx, so a .php upload must not be executable.
+        $stored = bin2hex(random_bytes(16)) . '.bin';
         if (!move_uploaded_file($f['tmp_name'], wrt_dir() . '/' . $stored)) return new WP_Error('mv', '保存失败', ['status' => 500]);
         $meta = ['name' => sanitize_file_name($f['name']), 'file' => $stored, 'size' => $f['size'], 'exp' => time() + $hours * 3600];
-        file_put_contents(wrt_dir() . '/' . $code . '.json', wp_json_encode($meta));
+        file_put_contents(wrt_meta_path($code), wp_json_encode($meta));
         return ['code' => $code, 'name' => $meta['name'], 'size' => $meta['size'], 'exp' => $meta['exp']];
     }]);
     register_rest_route('wr-transfer/v1', '/info', ['methods' => 'GET', 'permission_callback' => '__return_true', 'callback' => function ($req) {
         wrt_cleanup();
+        if (wrt_fail_limited()) return new WP_Error('rate', '尝试太频繁，稍后再试', ['status' => 429]);
         $code = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $req->get_param('code') ?? ''));
-        $j = wrt_dir() . '/' . $code . '.json';
-        if (!$code || !file_exists($j)) return new WP_Error('nf', '取件码不存在或已过期', ['status' => 404]);
+        $j = wrt_meta_path($code);
+        if (!$code || !file_exists($j)) { wrt_fail_hit(); return new WP_Error('nf', '取件码不存在或已过期', ['status' => 404]); }
         $m = json_decode(file_get_contents($j), true);
         return ['code' => $code, 'name' => $m['name'], 'size' => $m['size'], 'exp' => $m['exp']];
     }]);
     register_rest_route('wr-transfer/v1', '/download', ['methods' => 'GET', 'permission_callback' => '__return_true', 'callback' => function ($req) {
         wrt_cleanup();
+        if (wrt_fail_limited()) { status_header(429); echo '尝试太频繁，稍后再试'; exit; }
         $code = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $req->get_param('code') ?? ''));
-        $j = wrt_dir() . '/' . $code . '.json';
-        if (!$code || !file_exists($j)) { status_header(404); echo '取件码不存在或已过期'; exit; }
+        $j = wrt_meta_path($code);
+        if (!$code || !file_exists($j)) { wrt_fail_hit(); status_header(404); echo '取件码不存在或已过期'; exit; }
         $m = json_decode(file_get_contents($j), true);
-        $path = wrt_dir() . '/' . $m['file'];
+        $path = wrt_dir() . '/' . basename($m['file'] ?? '');
         if (!file_exists($path)) { status_header(404); echo '文件已过期'; exit; }
-        header('Content-Type: application/octet-stream');
+        header('Content-Type: application/octet-stream'); header('X-Content-Type-Options: nosniff');
         header('Content-Disposition: attachment; filename="' . rawurlencode($m['name']) . '"');
         header('Content-Length: ' . filesize($path));
         readfile($path); exit;
     }]);
 });
 add_action('template_redirect', function () {
-    if (strpos($_SERVER['REQUEST_URI'] ?? '', '/transfer') === false) return;
+    $wrt_path = rtrim(parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH) ?? '', '/'); if ($wrt_path !== '/transfer' && $wrt_path !== '/index.php/transfer') return;
     status_header(200); header('Content-Type: text/html; charset=utf-8');
     $home = esc_url(home_url('/')); $tools = esc_url(home_url('/index.php/tools/'));
     echo <<<HTML
